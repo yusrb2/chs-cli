@@ -2,3 +2,9 @@
 *.o
 *.out
 target/
+.chant-cache/
+build/
+target/
+*.o
+*.out
+*.debug
