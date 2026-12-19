@@ -1,0 +1,4 @@
+.chant-cache/
+*.o
+*.out
+target/
