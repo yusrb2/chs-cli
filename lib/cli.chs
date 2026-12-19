@@ -26,8 +26,18 @@ enum CliErr:
     UnknownSubcommand
     InvalidValueType
     CapacityExceeded
+    InvalidChoice
+    ConflictingFlags
+    MissingRequiredCompanion
     HelpRequested
     VersionRequested
+
+# Supported shell targets for completion script generation.
+#[derive(Debug, Eq, Clone)]
+enum Shell:
+    Bash
+    Zsh
+    Fish
 
 # Static contract for zero-vtable CLI output streaming (BufWriter or MemWriter).
 contract Writer:
@@ -83,7 +93,24 @@ task enc_field(v: TEXT) -> TEXT:
         return "\x07"
     return [v]
 
-task flag_spec(long_name: TEXT, short_name: TEXT, kind: FlagKind, required: FLAG, value_name: TEXT, default_val: TEXT, env_var: TEXT, help: TEXT, global: FLAG) -> TEXT:
+# Construct a full `FlagSpec` descriptor with constraints, negation, and visibility.
+# @pure
+# @param  long_name      TEXT      Long option name without `--`.
+# @param  short_name     TEXT      Single-char short option without `-`, or "".
+# @param  kind           FlagKind  Bool, Value, or MultiValue.
+# @param  required       FLAG      Whether the flag is mandatory.
+# @param  value_name     TEXT      Placeholder shown in `--help` (e.g. "FILE").
+# @param  default_val    TEXT      Default value if omitted, or "".
+# @param  env_var        TEXT      Environment variable fallback, or "".
+# @param  help           TEXT      Help description line.
+# @param  global         FLAG      Propagate to child subcommands.
+# @param  possible_csv   TEXT      Comma-separated allowed values, or "".
+# @param  conflicts_csv  TEXT      Comma-separated conflicting flag names, or "".
+# @param  requires_csv   TEXT      Comma-separated required companion flag names, or "".
+# @param  negatable      FLAG      Allow `--no-<long_name>` for Bool flags.
+# @param  hidden         FLAG      Hide from `--help`, completions, and typo hints.
+# @return TEXT Encoded FlagSpec descriptor.
+task flag_spec_full(long_name: TEXT, short_name: TEXT, kind: FlagKind, required: FLAG, value_name: TEXT, default_val: TEXT, env_var: TEXT, help: TEXT, global: FLAG, possible_csv: TEXT, conflicts_csv: TEXT, requires_csv: TEXT, negatable: FLAG, hidden: FLAG) -> TEXT:
     kc: TEXT = call flag_kind_code([kind])
     mut req_s: "0"
     if [required]:
@@ -91,12 +118,24 @@ task flag_spec(long_name: TEXT, short_name: TEXT, kind: FlagKind, required: FLAG
     mut glob_s: "0"
     if [global]:
         glob_s = "1"
+    mut neg_s: "0"
+    if [negatable]:
+        neg_s = "1"
+    mut hid_s: "0"
+    if [hidden]:
+        hid_s = "1"
     e_sn: TEXT = call enc_field([short_name])
     e_vn: TEXT = call enc_field([value_name])
     e_dv: TEXT = call enc_field([default_val])
     e_ev: TEXT = call enc_field([env_var])
     e_hp: TEXT = call enc_field([help])
-    return "F\x1f[long_name]\x1f[e_sn]\x1f[kc]\x1f[req_s]\x1f[e_vn]\x1f[e_dv]\x1f[e_ev]\x1f[e_hp]\x1f[glob_s]"
+    e_pv: TEXT = call enc_field([possible_csv])
+    e_cf: TEXT = call enc_field([conflicts_csv])
+    e_rq: TEXT = call enc_field([requires_csv])
+    return "F\x1f[long_name]\x1f[e_sn]\x1f[kc]\x1f[req_s]\x1f[e_vn]\x1f[e_dv]\x1f[e_ev]\x1f[e_hp]\x1f[glob_s]\x1f[e_pv]\x1f[e_cf]\x1f[e_rq]\x1f[neg_s]\x1f[hid_s]"
+
+task flag_spec(long_name: TEXT, short_name: TEXT, kind: FlagKind, required: FLAG, value_name: TEXT, default_val: TEXT, env_var: TEXT, help: TEXT, global: FLAG) -> TEXT:
+    return call flag_spec_full([long_name], [short_name], [kind], [required], [value_name], [default_val], [env_var], [help], [global], "", "", "", false, false)
 
 # Construct a `PositionalSpec` descriptor.
 # @pure
@@ -151,10 +190,16 @@ task subcmd_decode(item: TEXT) -> TEXT:
 # @param  aliases  LIST<TEXT>  Optional subcommand aliases.
 # @param  items    LIST<TEXT>  List of `flag_spec`, `pos_spec`, and `subcmd_item` entries.
 # @return TEXT Encoded CommandSpec descriptor.
-task cmd_spec(name: TEXT, version: TEXT, about: TEXT, aliases: LIST<TEXT>, items: LIST<TEXT>) -> TEXT:
+task cmd_spec_hidden(name: TEXT, version: TEXT, about: TEXT, aliases: LIST<TEXT>, items: LIST<TEXT>, hidden: FLAG) -> TEXT:
     alias_csv: TEXT = join [aliases] with ","
     body: TEXT = join [items] with "\x1e"
-    return "C\x1f[name]\x1f[version]\x1f[about]\x1f[alias_csv]\x1d[body]"
+    mut hid_s: "0"
+    if [hidden]:
+        hid_s = "1"
+    return "C\x1f[name]\x1f[version]\x1f[about]\x1f[alias_csv]\x1f[hid_s]\x1d[body]"
+
+task cmd_spec(name: TEXT, version: TEXT, about: TEXT, aliases: LIST<TEXT>, items: LIST<TEXT>) -> TEXT:
+    return call cmd_spec_hidden([name], [version], [about], [aliases], [items], false)
 
 # -----------------------------------------------------------------------------
 # 2. Pure Spec Inspection Helpers
@@ -253,6 +298,7 @@ task find_subcommand(items: LIST<TEXT>, token: TEXT) -> TEXT:
     each it in [items]:
         skip if not ([it] starts with "S\x1f")
         sub_spec: TEXT = call subcmd_decode([it])
+        skip if call cmd_header([sub_spec], 5) == "1"
         sname: TEXT = call cmd_header([sub_spec], 1)
         if [sname] == [token]:
             return [sub_spec]
@@ -347,14 +393,34 @@ task parse_long_flag(items: LIST<TEXT>, active_spec: TEXT, rest: SLICE) -> Resul
         fk: TEXT = call item_field([fspec], 3)
         if [fk] == "b":
             return Err(CliErr.UnexpectedValue)
-        return Ok("val\x1e\x1e[k]\x1e[k]\x1f[v]")
+        return Ok("val\x1e\x07\x1e[k]\x1e[k]\x1f[v]")
     fspec: TEXT = call find_flag_long([items], [rest_txt])
-    if [fspec] is empty:
+    if [fspec] is not empty:
+        fk: TEXT = call item_field([fspec], 3)
+        if [fk] == "b":
+            return Ok("bool\x1e\x07\x1e[rest_txt]\x1e[rest_txt]\x1f1")
+        return Ok("need\x1e[fspec]\x1e\x07\x1e\x07")
+    if [rest_txt] starts with "no-":
+        return call try_negated_flag([items], [rest_txt])
+    return Err(CliErr.UnknownFlag)
+
+# Match `--no-<name>` against a negatable boolean flag in `items`.
+# @pure
+# @param  items     LIST<TEXT>  Command items.
+# @param  rest_txt  TEXT        Flag name starting with `no-`.
+# @return Result<TEXT, CliErr> Encoded negation action or UnknownFlag.
+task try_negated_flag(items: LIST<TEXT>, rest_txt: TEXT) -> Result<TEXT, CliErr>:
+    rs: SLICE = [rest_txt]
+    base_s: SLICE = [rs][3..]
+    base_name: TEXT = "[base_s]"
+    nspec: TEXT = call find_flag_long([items], [base_name])
+    if [nspec] is empty:
         return Err(CliErr.UnknownFlag)
-    fk: TEXT = call item_field([fspec], 3)
-    if [fk] == "b":
-        return Ok("bool\x1e\x1e[rest_txt]\x1e")
-    return Ok("need\x1e[fspec]\x1e\x1e")
+    nfk: TEXT = call item_field([nspec], 3)
+    neg: TEXT = call item_field([nspec], 13)
+    if [nfk] == "b" and [neg] == "1":
+        return Ok("neg\x1e\x07\x1e[base_name]\x1e[base_name]\x1f0")
+    return Err(CliErr.UnknownFlag)
 
 # Parse a short flag or bundle (`-v`, `-vvv`, `-ofile`, `-vo file`).
 # Returns `"<expect_flag>\x1d<bumped_names_csv>\x1d<val_entry>"` or `Err(CliErr)`.
@@ -478,24 +544,131 @@ task resolve_flag_fallback(evar: TEXT, dval: TEXT) -> TEXT:
 # @param  sub_path  TEXT             Active subcommand path.
 # @param  pos_list  LIST<TEXT>       Positional values.
 # @return Result<TEXT, CliErr> Encoded `counts`+`vals` or MissingRequiredFlag.
+# Check if `val` is present in comma-separated `possible_csv`.
+# @pure
+# @param  possible_csv  TEXT  Comma-separated valid choices.
+# @param  val           TEXT  Supplied value.
+# @return FLAG `true` when `val` is allowed.
+task choice_is_valid(possible_csv: TEXT, val: TEXT) -> FLAG:
+    if [possible_csv] is empty:
+        return true
+    choices: LIST<TEXT> = split [possible_csv] by ","
+    each ch in [choices]:
+        if [ch] == [val]:
+            return true
+    return false
+
+# Validate `possible_values` for all supplied values of flag `ln`.
+# @pure
+# @param  ln            TEXT        Flag long name.
+# @param  possible_csv  TEXT        Comma-separated allowed values.
+# @param  v_list        LIST<TEXT>  Collected `name\x1fval` entries.
+# @return Result<TEXT, CliErr> Ok("") or InvalidChoice.
+task check_possible_values(ln: TEXT, possible_csv: TEXT, v_list: LIST<TEXT>) -> Result<TEXT, CliErr>:
+    if [possible_csv] is empty:
+        return Ok("")
+    prefix: TEXT = "[ln]\x1f"
+    plen: NUMBER = call text_len([prefix])
+    each entry in [v_list]:
+        skip if not ([entry] starts with [prefix])
+        es: SLICE = [entry]
+        vs: SLICE = [es][plen..]
+        v: TEXT = "[vs]"
+        if not (call choice_is_valid([possible_csv], [v])):
+            return Err(CliErr.InvalidChoice)
+    return Ok("")
+
+# Check whether flag `ln` is currently active (`count > 0` and not negated to `"0"`).
+# @pure
+# @param  ln      TEXT             Flag long name.
+# @param  c_map   MAP<TEXT, TEXT>  Hit counter map.
+# @param  v_list  LIST<TEXT>       Value list.
+# @return FLAG `true` if flag is active.
+task flag_is_active(ln: TEXT, c_map: MAP<TEXT, TEXT>, v_list: LIST<TEXT>) -> FLAG:
+    get [c_map][[ln]] or "0" -> [hit]
+    if [hit] == "0":
+        return false
+    prefix: TEXT = "[ln]\x1f"
+    plen: NUMBER = call text_len([prefix])
+    mut last_v: ""
+    each entry in [v_list]:
+        skip if not ([entry] starts with [prefix])
+        es: SLICE = [entry]
+        vs: SLICE = [es][plen..]
+        last_v = "[vs]"
+    if [last_v] == "0":
+        return false
+    return true
+
+# Validate `conflicts_with` and `requires` constraints for an active flag.
+# @pure
+# @param  it      TEXT             Encoded FlagSpec.
+# @param  c_map   MAP<TEXT, TEXT>  Hit counter map.
+# @param  v_list  LIST<TEXT>       Value list.
+# @return Result<TEXT, CliErr> Ok("") or ConflictingFlags / MissingRequiredCompanion.
+# Check whether any comma-separated flag in `csv` is active.
+# @pure
+# @param  csv     TEXT             Comma-separated flag names.
+# @param  c_map   MAP<TEXT, TEXT>  Hit counter map.
+# @param  v_list  LIST<TEXT>       Value list.
+# @return FLAG `true` if any flag in `csv` is active.
+task any_flag_active(csv: TEXT, c_map: MAP<TEXT, TEXT>, v_list: LIST<TEXT>) -> FLAG:
+    if [csv] is empty:
+        return false
+    names: LIST<TEXT> = split [csv] by ","
+    each n in [names]:
+        if call flag_is_active([n], [c_map], [v_list]):
+            return true
+    return false
+
+# Check whether all comma-separated flags in `csv` are active.
+# @pure
+# @param  csv     TEXT             Comma-separated flag names.
+# @param  c_map   MAP<TEXT, TEXT>  Hit counter map.
+# @param  v_list  LIST<TEXT>       Value list.
+# @return FLAG `true` if every flag in `csv` is active.
+task all_flags_active(csv: TEXT, c_map: MAP<TEXT, TEXT>, v_list: LIST<TEXT>) -> FLAG:
+    if [csv] is empty:
+        return true
+    names: LIST<TEXT> = split [csv] by ","
+    each n in [names]:
+        if not (call flag_is_active([n], [c_map], [v_list])):
+            return false
+    return true
+
+task check_flag_relations(it: TEXT, c_map: MAP<TEXT, TEXT>, v_list: LIST<TEXT>) -> Result<TEXT, CliErr>:
+    ln: TEXT = call item_field([it], 1)
+    if not (call flag_is_active([ln], [c_map], [v_list])):
+        return Ok("")
+    cf_csv: TEXT = call item_field([it], 11)
+    if call any_flag_active([cf_csv], [c_map], [v_list]):
+        return Err(CliErr.ConflictingFlags)
+    rq_csv: TEXT = call item_field([it], 12)
+    if not (call all_flags_active([rq_csv], [c_map], [v_list])):
+        return Err(CliErr.MissingRequiredCompanion)
+    return Ok("")
+
 task finalize_flags(items: LIST<TEXT>, counts: MAP<TEXT, TEXT>, vals: LIST<TEXT>, sub_path: TEXT, pos_list: LIST<TEXT>) -> Result<TEXT, CliErr>:
     mut c_map: [counts]
     mut v_list: [vals]
     each it in [items]:
         skip if not ([it] starts with "F\x1f")
+        skip if call item_field([it], 14) == "1"
         ln: TEXT = call item_field([it], 1)
-        fk: TEXT = call item_field([it], 3)
         req: TEXT = call item_field([it], 4)
         dval: TEXT = call item_field([it], 6)
         evar: TEXT = call item_field([it], 7)
         get [c_map][[ln]] or "0" -> [hit_s]
-        if [hit_s] == "0" and [fk] != "b":
+        if [hit_s] == "0":
             resolved: TEXT = call resolve_flag_fallback([evar], [dval])
             c_map = call maybe_add_resolved([c_map], [v_list], [ln], [resolved])
             v_list = call append_val_if_nonempty([v_list], [ln], [resolved])
         get [c_map][[ln]] or "0" -> [final_hit]
         if [req] == "1" and [final_hit] == "0":
             return Err(CliErr.MissingRequiredFlag)
+        pv_csv: TEXT = call item_field([it], 10)
+        _pv: TEXT = call check_possible_values([ln], [pv_csv], [v_list])?
+        _rel: TEXT = call check_flag_relations([it], [c_map], [v_list])?
     _p: TEXT = call validate_positionals([items], [pos_list])?
     return Ok(call encode_parsed([sub_path], [c_map], [v_list], [pos_list]))
 
@@ -548,6 +721,18 @@ task bump_csv_flags(counts: MAP<TEXT, TEXT>, bcsv: TEXT) -> MAP<TEXT, TEXT>:
 # @param  sub_path  TEXT  Existing path.
 # @param  sname     TEXT  Child subcommand name.
 # @return TEXT Joined path.
+task dec_sentinel(s: TEXT) -> TEXT:
+    if [s] == "\x07":
+        return ""
+    return [s]
+
+task append_raw_if_valid(v_list: LIST<TEXT>, entry: TEXT) -> LIST<TEXT>:
+    if [entry] == "\x07" or [entry] is empty:
+        return [v_list]
+    mut out: [v_list]
+    add [entry] to [out]
+    return [out]
+
 task join_sub_path(sub_path: TEXT, sname: TEXT) -> TEXT:
     if [sub_path] is empty:
         return [sname]
@@ -587,12 +772,12 @@ task parse_args(spec: SLICE, argv: LIST<TEXT>) -> Result<TEXT, CliErr>:
             arg_s: SLICE = [arg]
             l_res: TEXT = call parse_long_flag([items], [active_spec], [arg_s][2..])?
             lp: LIST<TEXT> = split [l_res] by "\x1e"
-            get [lp][1] or "" -> [exp]
-            get [lp][2] or "" -> [bname]
-            get [lp][3] or "" -> [ventry]
-            expect_flag = [exp]
-            counts = call bump_csv_flags([counts], [bname])
-            add [ventry] to [vals]
+            get [lp][1] or "" -> [exp_raw]
+            get [lp][2] or "" -> [bname_raw]
+            get [lp][3] or "" -> [ventry_raw]
+            expect_flag = call dec_sentinel([exp_raw])
+            counts = call bump_csv_flags([counts], call dec_sentinel([bname_raw]))
+            vals = call append_raw_if_valid([vals], [ventry_raw])
             skip
         arg_len: NUMBER = call text_len([arg])
         if [arg] starts with "-" and [arg_len] > 1:
@@ -663,7 +848,12 @@ task flag_count(parsed: SLICE, name: SLICE) -> NUMBER:
 # @param  name    SLICE  Flag long name.
 # @return FLAG `true` when flag count > 0.
 task has_flag(parsed: SLICE, name: SLICE) -> FLAG:
-    return call flag_count([parsed], [name]) > 0
+    if call flag_count([parsed], [name]) <= 0:
+        return false
+    v: TEXT = call get_str([parsed], [name])
+    if [v] == "0" or [v] == "false":
+        return false
+    return true
 
 # Return the last string value for flag `name`, or `""` if absent.
 # @pure
@@ -866,6 +1056,7 @@ task suggest_flag(spec: SLICE, bad_flag: SLICE) -> TEXT:
     mut best_dist: 3
     each it in [items]:
         skip if not ([it] starts with "F\x1f")
+        skip if call item_field([it], 14) == "1"
         ln: TEXT = call item_field([it], 1)
         d: NUMBER = call levenshtein_bounded([clean], [ln])
         if [d] < [best_dist]:
@@ -885,6 +1076,7 @@ task suggest_subcommand(spec: SLICE, bad_sub: SLICE) -> TEXT:
     each it in [items]:
         skip if not ([it] starts with "S\x1f")
         sub_spec: TEXT = call subcmd_decode([it])
+        skip if call cmd_header([sub_spec], 5) == "1"
         sname: TEXT = call cmd_header([sub_spec], 1)
         d: NUMBER = call levenshtein_bounded([bad_sub], [sname])
         if [d] < [best_dist]:
@@ -913,6 +1105,7 @@ task format_help_commands(items: LIST<TEXT>) -> LIST<TEXT>:
     each it in [items]:
         skip if not ([it] starts with "S\x1f")
         sub_spec: TEXT = call subcmd_decode([it])
+        skip if call cmd_header([sub_spec], 5) == "1"
         sn: TEXT = call cmd_header([sub_spec], 1)
         sa: TEXT = call cmd_header([sub_spec], 3)
         pad: TEXT = call pad_spaces(18 - call text_len([sn]))
@@ -957,9 +1150,14 @@ task format_option_line(it: TEXT) -> TEXT:
     dv: TEXT = call item_field([it], 6)
     ev: TEXT = call item_field([it], 7)
     hp: TEXT = call item_field([it], 8)
-    mut left: "      --[ln]"
+    pv: TEXT = call item_field([it], 10)
+    neg: TEXT = call item_field([it], 13)
+    mut disp_ln: "--[ln]"
+    if [neg] == "1":
+        disp_ln = "--\[no-][ln]"
+    mut left: "      [disp_ln]"
     if [sn] is not empty:
-        left = "  -[sn], --[ln]"
+        left = "  -[sn], [disp_ln]"
     if [fk] != "b":
         mut vtag: "VALUE"
         if [vn] is not empty:
@@ -967,6 +1165,9 @@ task format_option_line(it: TEXT) -> TEXT:
         left = "[left] <[vtag]>"
     pad: TEXT = call pad_spaces(28 - call text_len([left]))
     mut desc: [hp]
+    if [pv] is not empty:
+        pv_disp: TEXT = replace "," with ", " in [pv]
+        desc = "[desc] \[possible values: [pv_disp]]"
     if [dv] is not empty:
         desc = "[desc] \[default: [dv]]"
     if [ev] is not empty:
@@ -977,6 +1178,7 @@ task format_help_options(items: LIST<TEXT>, ver: TEXT) -> LIST<TEXT>:
     mut lines: LIST<TEXT> = ["", "Options:"]
     each it in [items]:
         skip if not ([it] starts with "F\x1f")
+        skip if call item_field([it], 14) == "1"
         add call format_option_line([it]) to [lines]
     add "  -h, --help                Print help" to [lines]
     if [ver] is not empty:
@@ -1048,6 +1250,9 @@ task format_error(spec: SLICE, err: CliErr, detail: SLICE) -> TEXT:
         CliErr.UnknownSubcommand -> msg = "error: unknown subcommand '[detail]'"
         CliErr.InvalidValueType -> msg = "error: invalid value type for '[detail]'"
         CliErr.CapacityExceeded -> msg = "error: argument capacity exceeded"
+        CliErr.InvalidChoice -> msg = "error: invalid value '[detail]' (not in allowed choices)"
+        CliErr.ConflictingFlags -> msg = "error: conflicting flags supplied around '[detail]'"
+        CliErr.MissingRequiredCompanion -> msg = "error: missing required companion flag for '[detail]'"
         CliErr.HelpRequested -> msg = ""
         CliErr.VersionRequested -> msg = ""
     mut hint: ""
@@ -1118,6 +1323,185 @@ task print_error(spec: SLICE, err: CliErr, detail: SLICE):
     w: NUMBER = call io_stderr_writer()
     defer call io_close([w])
     _r1: call write_error([spec], [err], [detail], [w])
+
+# -----------------------------------------------------------------------------
+# 6. POSIX Exit Code Helpers & Shell Completion Generator (Bash, Zsh, Fish)
+# -----------------------------------------------------------------------------
+
+# Map `CliErr` to POSIX exit code (`0` for help/version, `2` for usage errors).
+# @pure
+# @param  err  CliErr  CLI error variant.
+# @return NUMBER POSIX exit code (`0` or `2`).
+task exit_code(err: CliErr) -> NUMBER:
+    match [err]:
+        CliErr.HelpRequested -> return 0
+        CliErr.VersionRequested -> return 0
+        _ -> return 2
+
+# Render help/version/error to stdout/stderr via `BufWriter` and return POSIX exit code.
+# @param  spec    SLICE   Encoded CommandSpec.
+# @param  err     CliErr  CLI error variant.
+# @param  detail  SLICE   Offending token.
+# @return NUMBER Exit code (`0` or `2`).
+task handle_cli_err(spec: SLICE, err: CliErr, detail: SLICE) -> NUMBER:
+    if [err] is CliErr.HelpRequested:
+        call print_help([spec])
+        return 0
+    if [err] is CliErr.VersionRequested:
+        call print_version([spec])
+        return 0
+    call print_error([spec], [err], [detail])
+    return 2
+
+# Collect visible long flags (including `--no-<flag>` for negatable flags).
+# @pure
+# @param  items  LIST<TEXT>  Command items.
+# @return LIST<TEXT> Visible flag tokens.
+task visible_flag_tokens(items: LIST<TEXT>) -> LIST<TEXT>:
+    mut out: LIST<TEXT> = ["--help"]
+    each it in [items]:
+        skip if not ([it] starts with "F\x1f")
+        skip if call item_field([it], 14) == "1"
+        ln: TEXT = call item_field([it], 1)
+        add "--[ln]" to [out]
+        if call item_field([it], 13) == "1":
+            add "--no-[ln]" to [out]
+    return [out]
+
+# Collect visible subcommand names.
+# @pure
+# @param  items  LIST<TEXT>  Command items.
+# @return LIST<TEXT> Visible subcommand names.
+task visible_subcmd_names(items: LIST<TEXT>) -> LIST<TEXT>:
+    mut out: LIST<TEXT> = []
+    each it in [items]:
+        skip if not ([it] starts with "S\x1f")
+        sub_spec: TEXT = call subcmd_decode([it])
+        skip if call cmd_header([sub_spec], 5) == "1"
+        add call cmd_header([sub_spec], 1) to [out]
+    return [out]
+
+# Generate Bash completion script for `spec`.
+# @pure
+# @param  spec  SLICE  Encoded CommandSpec.
+# @return TEXT Bash completion script.
+task format_completion_bash(spec: SLICE) -> TEXT:
+    name: TEXT = call cmd_header([spec], 1)
+    items: LIST<TEXT> = call cmd_items([spec])
+    mut words: call visible_flag_tokens([items])
+    subs: LIST<TEXT> = call visible_subcmd_names([items])
+    each s in [subs]:
+        add [s] to [words]
+    wstr: TEXT = join [words] with " "
+    mut pv_cases: ""
+    each it in [items]:
+        skip if not ([it] starts with "F\x1f")
+        skip if call item_field([it], 14) == "1"
+        pv: TEXT = call item_field([it], 10)
+        skip if [pv] is empty
+        ln: TEXT = call item_field([it], 1)
+        pws: TEXT = replace "," with " " in [pv]
+        pv_cases = "[pv_cases]        --[ln]) COMPREPLY=( $(compgen -W \"[pws]\" -- \"$cur\") ); return 0 ;;\n"
+    return "_[name]_completions() {\n    local cur=\"\${COMP_WORDS[COMP_CWORD]}\"\n    local prev=\"\${COMP_WORDS[COMP_CWORD-1]}\"\n    case \"$prev\" in\n[pv_cases]    esac\n    COMPREPLY=( $(compgen -W \"[wstr]\" -- \"$cur\") )\n}\ncomplete -F _[name]_completions [name]\n"
+
+# Generate Zsh `#compdef` completion script for `spec`.
+# @pure
+# @param  spec  SLICE  Encoded CommandSpec.
+# @return TEXT Zsh completion script.
+task format_completion_zsh(spec: SLICE) -> TEXT:
+    name: TEXT = call cmd_header([spec], 1)
+    items: LIST<TEXT> = call cmd_items([spec])
+    mut lines: LIST<TEXT> = ["#compdef [name]", "_[name]() {", "    _arguments \\"]
+    each it in [items]:
+        skip if not ([it] starts with "F\x1f")
+        skip if call item_field([it], 14) == "1"
+        ln: TEXT = call item_field([it], 1)
+        hp: TEXT = call item_field([it], 8)
+        add "        '--[ln]\[[hp]]' \\" to [lines]
+    subs: LIST<TEXT> = call visible_subcmd_names([items])
+    if count of [subs] > 0:
+        sstr: TEXT = join [subs] with " "
+        add "        '1:command:([sstr])'" to [lines]
+    else:
+        add "        '*:file:_files'" to [lines]
+    add "}" to [lines]
+    add "_[name] \"$@\"" to [lines]
+    joined: TEXT = join [lines] with "\n"
+    return "[joined]\n"
+
+# Format a single Fish `complete -c ...` line for a visible flag.
+# @pure
+# @param  name  TEXT  Command name.
+# @param  it    TEXT  Encoded FlagSpec item.
+# @return TEXT Fish completion line.
+task fish_flag_line(name: TEXT, it: TEXT) -> TEXT:
+    ln: TEXT = call item_field([it], 1)
+    sn: TEXT = call item_field([it], 2)
+    hp: TEXT = call item_field([it], 8)
+    pv: TEXT = call item_field([it], 10)
+    mut line: "complete -c [name] -l [ln]"
+    if [sn] is not empty:
+        line = "[line] -s [sn]"
+    if [pv] is not empty:
+        pws: TEXT = replace "," with " " in [pv]
+        line = "[line] -x -a \"[pws]\""
+    if [hp] is not empty:
+        line = "[line] -d '[hp]'"
+    return [line]
+
+# Generate Fish shell completion script for `spec`.
+# @pure
+# @param  spec  SLICE  Encoded CommandSpec.
+# @return TEXT Fish completion script.
+task format_completion_fish(spec: SLICE) -> TEXT:
+    name: TEXT = call cmd_header([spec], 1)
+    items: LIST<TEXT> = call cmd_items([spec])
+    mut lines: LIST<TEXT> = []
+    each it in [items]:
+        skip if not ([it] starts with "S\x1f")
+        sub_spec: TEXT = call subcmd_decode([it])
+        skip if call cmd_header([sub_spec], 5) == "1"
+        sn: TEXT = call cmd_header([sub_spec], 1)
+        sa: TEXT = call cmd_header([sub_spec], 3)
+        add "complete -c [name] -n '__fish_use_subcommand' -a '[sn]' -d '[sa]'" to [lines]
+    each it in [items]:
+        skip if not ([it] starts with "F\x1f")
+        skip if call item_field([it], 14) == "1"
+        add call fish_flag_line([name], [it]) to [lines]
+    add "complete -c [name] -s h -l help -d 'Print help'" to [lines]
+    joined: TEXT = join [lines] with "\n"
+    return "[joined]\n"
+
+# Generate shell completion script for `Bash`, `Zsh`, or `Fish`.
+# @pure
+# @param  spec   SLICE  Encoded CommandSpec.
+# @param  shell  Shell  Target shell enum.
+# @return TEXT Shell completion script.
+task format_completion(spec: SLICE, shell: Shell) -> TEXT:
+    match [shell]:
+        Shell.Bash -> return call format_completion_bash([spec])
+        Shell.Zsh -> return call format_completion_zsh([spec])
+        Shell.Fish -> return call format_completion_fish([spec])
+
+# Write shell completion script to an open `BufWriter` handle (`std/io`).
+# @param  spec   SLICE   Encoded CommandSpec.
+# @param  shell  Shell   Target shell enum.
+# @param  w      NUMBER  Open BufWriter handle.
+# @return Result<(), CliErr> Ok(()) or CliErr.CapacityExceeded.
+task write_completion(spec: SLICE, shell: Shell, w: NUMBER) -> Result<(), CliErr>:
+    txt: TEXT = call format_completion([spec], [shell])
+    _w1: UNIT = call io_write_str([w], [txt]).map_err(CliErr.CapacityExceeded)?
+    _w2: UNIT = call io_flush([w]).map_err(CliErr.CapacityExceeded)?
+    return Ok(())
+
+# Print shell completion script to stdout via stack `BufWriter`.
+# @param  spec   SLICE  Encoded CommandSpec.
+# @param  shell  Shell  Target shell enum.
+# @return void
+task print_completion(spec: SLICE, shell: Shell):
+    w: NUMBER = call io_stdout_writer()
+    defer call io_close([w])
+    _r1: call write_completion([spec], [shell], [w])
 
 # -----------------------------------------------------------------------------
 # 6. Inline Unit Tests & Zero-Allocation Micro-Benchmarks
@@ -1200,6 +1584,156 @@ test "Levenshtein typo hints, format_help, and format_error":
     assert [help_txt] contains "[default: out.txt]"
     err_txt: TEXT = call format_error([spec], CliErr.UnknownFlag, "--outpt")
     assert [err_txt] contains "Hint: did you mean '--output'?"
+
+test "glob expansion: 200+ trailing variadic positional args without CapacityExceeded":
+    p_files: TEXT = call pos_spec("files", false, true, "Input files")
+    no_al: LIST<TEXT> = []
+    mut items: LIST<TEXT> = []
+    add [p_files] to [items]
+    spec: TEXT = call cmd_spec("globber", "0.1.0", "Glob test", [no_al], [items])
+    mut argv: LIST<TEXT> = []
+    mut idx: 0
+    repeat 210 times:
+        add "src/file_[idx].chs" to [argv]
+        idx += 1
+    res: call parse_args([spec], [argv])
+    assert res.is_ok()
+    parsed: TEXT = call parse_args_or([spec], [argv], "")
+    ps: LIST<TEXT> = call positionals([parsed])
+    assert count of [ps] is 210
+
+test "flag constraints: possible_values, conflicts_with, and requires":
+    f_fmt: TEXT = call flag_spec_full("format", "f", FlagKind.Value, false, "FMT", "text", "", "Output format", false, "json,csv,text", "", "", false, false)
+    f_quiet: TEXT = call flag_spec_full("quiet", "q", FlagKind.Bool, false, "", "", "", "Quiet mode", false, "", "verbose", "", false, false)
+    f_verb: TEXT = call flag_spec_full("verbose", "v", FlagKind.Bool, false, "", "", "", "Verbose mode", false, "", "quiet", "", false, false)
+    f_tls: TEXT = call flag_spec_full("tls", "", FlagKind.Bool, false, "", "", "", "Enable TLS", false, "", "", "cert", false, false)
+    f_cert: TEXT = call flag_spec_full("cert", "", FlagKind.Value, false, "FILE", "", "", "TLS cert", false, "", "", "", false, false)
+    no_al: LIST<TEXT> = []
+    mut items: LIST<TEXT> = []
+    add [f_fmt] to [items]
+    add [f_quiet] to [items]
+    add [f_verb] to [items]
+    add [f_tls] to [items]
+    add [f_cert] to [items]
+    spec: TEXT = call cmd_spec("app", "0.1.0", "Constraints", [no_al], [items])
+    a_ok: LIST<TEXT> = ["--format=json", "--tls", "--cert", "a.pem"]
+    assert call parse_args([spec], [a_ok]).is_ok()
+    a_bad_ch: LIST<TEXT> = ["--format=yaml"]
+    assert not call parse_args([spec], [a_bad_ch]).is_ok()
+    a_conf: LIST<TEXT> = ["--quiet", "--verbose"]
+    assert not call parse_args([spec], [a_conf]).is_ok()
+    a_req: LIST<TEXT> = ["--tls"]
+    assert not call parse_args([spec], [a_req]).is_ok()
+    h: TEXT = call format_help([spec])
+    assert [h] contains "[possible values: json, csv, text]"
+
+test "negatable boolean flags (--no-color) and last-one-wins":
+    f_col: TEXT = call flag_spec_full("color", "", FlagKind.Bool, false, "", "true", "", "Colorize output", false, "", "", "", true, false)
+    no_al: LIST<TEXT> = []
+    mut items: LIST<TEXT> = []
+    add [f_col] to [items]
+    spec: TEXT = call cmd_spec("colapp", "0.1.0", "Color app", [no_al], [items])
+    a_neg: LIST<TEXT> = ["--no-color"]
+    r_neg: call parse_args([spec], [a_neg])
+    assert r_neg.is_ok()
+    a_toggle: LIST<TEXT> = ["--no-color", "--color"]
+    assert call parse_args([spec], [a_toggle]).is_ok()
+    a_toggle2: LIST<TEXT> = ["--color", "--no-color"]
+    assert call parse_args([spec], [a_toggle2]).is_ok()
+    h: TEXT = call format_help([spec])
+    assert [h] contains "--[no-]color"
+
+test "shell completions (Bash, Zsh, Fish) and hidden flags/exit_code":
+    f_fmt: TEXT = call flag_spec_full("format", "f", FlagKind.Value, false, "FMT", "", "", "Format", false, "json,csv", "", "", false, false)
+    f_col: TEXT = call flag_spec_full("color", "", FlagKind.Bool, false, "", "", "", "Color", false, "", "", "", true, false)
+    f_hid: TEXT = call flag_spec_full("secret-debug", "", FlagKind.Bool, false, "", "", "", "Internal", false, "", "", "", false, true)
+    no_al: LIST<TEXT> = []
+    empty_it: LIST<TEXT> = []
+    sub_b: TEXT = call cmd_spec("build", "", "Build", [no_al], [empty_it])
+    mut items: LIST<TEXT> = []
+    add [f_fmt] to [items]
+    add [f_col] to [items]
+    add [f_hid] to [items]
+    add call subcmd_item([sub_b]) to [items]
+    spec: TEXT = call cmd_spec("mytool", "0.1.0", "My tool", [no_al], [items])
+    a_hid: LIST<TEXT> = ["--secret-debug"]
+    assert call parse_args([spec], [a_hid]).is_ok()
+    assert not (call format_help([spec]) contains "secret-debug")
+    assert call suggest_flag([spec], "--secret-debg") == ""
+    c_bash: TEXT = call format_completion([spec], Shell.Bash)
+    assert [c_bash] contains "complete -F _mytool_completions mytool"
+    assert [c_bash] contains "--no-color"
+    assert not ([c_bash] contains "secret-debug")
+    c_zsh: TEXT = call format_completion([spec], Shell.Zsh)
+    assert [c_zsh] contains "#compdef mytool"
+    assert not ([c_zsh] contains "secret-debug")
+    c_fish: TEXT = call format_completion([spec], Shell.Fish)
+    assert [c_fish] contains "complete -c mytool"
+    assert [c_fish] contains "json csv"
+    assert not ([c_fish] contains "secret-debug")
+    assert call exit_code(CliErr.HelpRequested) is 0
+    assert call exit_code(CliErr.VersionRequested) is 0
+    assert call exit_code(CliErr.InvalidChoice) is 2
+
+# Parse CLI arguments and return raw `"OK\x01<parsed>"` or `"ERR\x01<err_name>"` string.
+# @param  spec  SLICE       Encoded CommandSpec.
+# @param  argv  LIST<TEXT>  Argument vector (excluding argv[0]).
+# @return TEXT Raw status-prefixed result.
+#[allow(W014)]
+task parse_args_raw(spec: SLICE, argv: LIST<TEXT>) -> TEXT:
+    r: call parse_args([spec], [argv])
+    if r.is_ok():
+        return "1"
+    return "0"
+
+# Helper to run `parse_args` and return `fallback` on error without needing `unwrap_or`.
+# @param  spec      SLICE       Encoded CommandSpec.
+# @param  argv      LIST<TEXT>  Argument vector.
+# @param  fallback  TEXT        Fallback string.
+# @return TEXT ParsedCli string or fallback.
+task parse_args_or(spec: SLICE, argv: LIST<TEXT>, fallback: TEXT) -> TEXT:
+    mut active_spec: TEXT = "[spec]"
+    mut sub_path: TEXT = ""
+    mut items: LIST<TEXT> = call cmd_items([active_spec])
+    mut counts: map of TEXT
+    mut vals: LIST<TEXT> = []
+    mut pos_list: LIST<TEXT> = []
+    mut raw_mode: FLAG = false
+    mut expect_flag: TEXT = ""
+    argc: NUMBER = count of [argv]
+    mut i: 0
+    repeat [argc] times:
+        get [argv][i] or "" -> [arg]
+        i += 1
+        if [expect_flag] is not empty:
+            ln: TEXT = call item_field([expect_flag], 1)
+            counts = call bump_flag_count([counts], [ln])
+            add "[ln]\x1f[arg]" to [vals]
+            expect_flag = ""
+            skip
+        if [raw_mode]:
+            add [arg] to [pos_list]
+            skip
+        if [arg] == "--":
+            raw_mode = true
+            skip
+        if [arg] == "-":
+            add "-" to [pos_list]
+            skip
+        if [arg] starts with "--":
+            skip
+        arg_len: NUMBER = call text_len([arg])
+        if [arg] starts with "-" and [arg_len] > 1:
+            return [fallback]
+        sub: TEXT = call find_subcommand([items], [arg])
+        if count of [pos_list] == 0 and [sub] is not empty:
+            active_spec = call inherit_global_flags([items], [sub])
+            items = call cmd_items([active_spec])
+            sname: TEXT = call cmd_header([active_spec], 1)
+            sub_path = call join_sub_path([sub_path], [sname])
+            skip
+        add [arg] to [pos_list]
+    return call encode_parsed([sub_path], [counts], [vals], [pos_list])
 
 bench "parse_args 10+ complex args (subcommand + bundle + long + pos)":
     f_v: TEXT = call flag_spec("verbose", "v", FlagKind.Bool, false, "", "", "", "Verbose", true)
